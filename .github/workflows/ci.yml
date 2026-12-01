@@ -1,0 +1,101 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env: { POSTGRES_USER: documind, POSTGRES_PASSWORD: documind, POSTGRES_DB: documind_test }
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U documind" --health-interval 5s --health-timeout 3s --health-retries 20
+      redis:
+        image: redis:7-alpine
+        ports: ["6379:6379"]
+    env:
+      TEST_DATABASE_URL: postgresql+psycopg://documind:documind@localhost:5432/documind_test
+      TEST_REDIS_URL: redis://localhost:6379/15
+    defaults: { run: { working-directory: backend } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with: { enable-cache: true, cache-dependency-glob: backend/pyproject.toml }
+      - run: uv venv --python 3.13 .venv && uv pip install --python .venv/bin/python -e ".[dev]"
+      - name: Lint
+        run: .venv/bin/ruff check app tests migrations && .venv/bin/ruff format --check app tests migrations
+      - name: Type check (advisory — see docs/PROGRESS.md)
+        run: .venv/bin/mypy app || true
+      - name: Migrations apply cleanly (upgrade → downgrade → upgrade)
+        run: |
+          export ALEMBIC_DATABASE_URL=$TEST_DATABASE_URL
+          .venv/bin/alembic upgrade head && .venv/bin/alembic downgrade base && .venv/bin/alembic upgrade head
+      - name: Tests
+        run: .venv/bin/pytest -q --cov=app --cov-report=term-missing:skip-covered
+
+  frontend:
+    runs-on: ubuntu-latest
+    defaults: { run: { working-directory: frontend } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 24, cache: npm, cache-dependency-path: frontend/package-lock.json }
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm test
+      - run: npx next build
+        env: { NEXT_TELEMETRY_DISABLED: "1" }
+
+  e2e:
+    needs: [backend, frontend]
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env: { POSTGRES_USER: documind, POSTGRES_PASSWORD: documind, POSTGRES_DB: documind }
+        ports: ["5433:5432"]
+        options: --health-cmd "pg_isready -U documind" --health-interval 5s --health-retries 20
+      redis:
+        image: redis:7-alpine
+        ports: ["6380:6379"]
+    env:
+      SECRET_KEY: ci-only-secret-key-ci-only-secret-key-0123456789
+      PUBLIC_APP_URL: http://localhost:3000
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - uses: actions/setup-node@v4
+        with: { node-version: 24, cache: npm, cache-dependency-path: frontend/package-lock.json }
+      - uses: actions/cache@v4
+        with: { path: data/models, key: onnx-models-v1 }
+      - name: Install
+        run: |
+          sudo apt-get update && sudo apt-get install -y tesseract-ocr
+          cd backend && uv venv --python 3.13 .venv && uv pip install --python .venv/bin/python -e . && cd ..
+          cd frontend && npm ci && npx playwright install --with-deps chromium
+      - name: Start stack
+        run: |
+          cd backend && .venv/bin/alembic upgrade head
+          nohup .venv/bin/uvicorn app.main:app --port 8000 > ../api.log 2>&1 &
+          nohup .venv/bin/celery -A app.workers.celery_app worker -Q ingestion,ai,default --concurrency=2 > ../worker.log 2>&1 &
+          cd ../frontend && npx next build && (nohup npx next start -p 3000 > ../web.log 2>&1 &)
+          for i in $(seq 1 60); do curl -sf localhost:3000/api/v1/health/ready && break; sleep 2; done
+      - name: API smoke test (17-step journey, real models)
+        run: backend/.venv/bin/python scripts/smoke_test.py --base http://localhost:3000
+      - name: Browser E2E
+        run: cd frontend && E2E_BASE_URL=http://localhost:3000 PW_CHANNEL=chromium npx playwright test
+      - if: failure()
+        run: tail -n 200 api.log worker.log web.log
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with: { name: playwright-traces, path: frontend/test-results }
